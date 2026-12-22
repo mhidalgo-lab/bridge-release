@@ -1,0 +1,24 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:best-practices", ":semanticCommits", ":dependencyDashboard", ":gitSignOff"],
+  "schedule": ["before 6am on monday"],
+  "timezone": "UTC",
+  "minimumReleaseAge": "3 days",
+  "internalChecksFilter": "strict",
+  "labels": ["dependencies"],
+  "packageRules": [
+    { "matchManagers": ["github-actions"], "groupName": "GitHub Actions", "pinDigests": true },
+    { "matchUpdateTypes": ["major"], "dependencyDashboardApproval": true }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "mcp-publisher: the release tag and the archive's sha256 change in one pull request.",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>github-release-attachments) depName=(?<depName>[\\w.-]+/[\\w.-]+)\\n\\s*[A-Z0-9_]+_VERSION: (?<currentValue>v\\d+\\.\\d+\\.\\d+)\\n(?:\\s*#.*\\n)*\\s*[A-Z0-9_]+_SHA256: (?<currentDigest>[a-f0-9]{64})\\n"
+      ],
+      "versioningTemplate": "semver-coerced"
+    }
+  ]
+}

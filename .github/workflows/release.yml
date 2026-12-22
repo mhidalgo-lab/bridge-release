@@ -1,0 +1,459 @@
+# The release of every bridge repository (README.md). Called from the repository's own `release.yml` on push to main.
+#
+#   plan → version                                     changesets, or shipped dependency updates: the version PR
+#   plan → build → stage → npm → github, image, registry → verify
+#
+# People act three times: merge the version PR, approve the `release` environment (stage), approve the version on
+# npmjs.com with 2FA (npm waits for it). A version already on npm but missing elsewhere is finished without `stage`,
+# from the commit npm's provenance names. `verify` fails unless every channel has the version.
+#
+# Jobs that can mint an OIDC token or write anything never check out the released repository or run its code: they use
+# the artifacts of build.yml and, where needed, scripts/release.ts of this repository at the called commit.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: The npm package name, which is also the image and MCP Registry name
+        required: true
+        type: string
+      enabled:
+        description: Publish. When false, only the version PR is kept up to date
+        required: true
+        type: boolean
+      dockerfile:
+        type: string
+        default: docker/Dockerfile
+      npm-wait-minutes:
+        description: How long to wait for the approval on npmjs.com
+        type: number
+        default: 60
+
+permissions: {}
+
+env:
+  PACKAGE: ${{ inputs.package }}
+  DOCKERFILE: ${{ inputs.dockerfile }}
+  VERSION_RE: '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .bridge-release
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: plan
+        # Explicit bash enables pipefail, so a failing plan fails the step instead of passing with empty outputs.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .bridge-release/scripts/release.ts plan | tee -a "$GITHUB_OUTPUT"
+
+  version:
+    name: Version PR
+    needs: plan
+    if: needs.plan.outputs.mode == 'version'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      # Full history: `changeset version` would otherwise fetch it, without credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .bridge-release
+          persist-credentials: false
+      # Out of the working tree, which changesets commits as a whole.
+      - run: mv .bridge-release "$RUNNER_TEMP/bridge-release"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - run: pnpm install --frozen-lockfile
+      # Renovate merges shipped dependency updates without a changeset. `version-packages` consumes this one below.
+      - name: Changeset for shipped dependency updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node "$RUNNER_TEMP/bridge-release/scripts/release.ts" dependency-changeset
+      - uses: changesets/action/version@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        with:
+          script: pnpm version-packages
+          commit-message: |
+            chore(release): version packages
+
+            Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          pr-title: 'chore(release): version packages'
+
+  build:
+    name: Build
+    needs: plan
+    if: inputs.enabled && (needs.plan.outputs.mode == 'publish' || needs.plan.outputs.mode == 'finish')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      package: ${{ inputs.package }}
+      ref: ${{ needs.plan.outputs.sha }}
+      dockerfile: ${{ inputs.dockerfile }}
+
+  stage:
+    name: Stage on npm
+    needs: [plan, build]
+    if: needs.plan.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/${{ inputs.package }}
+    permissions:
+      id-token: write # npm trusted publishing and provenance
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      INTEGRITY: ${{ needs.build.outputs.integrity }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            token.actions.githubusercontent.com:443
+            registry.npmjs.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      # By id from this run; the action fails when the artifact's digest does not match.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.package-artifact }}
+          path: package
+          merge-multiple: true
+      # `npm stage publish` never goes live on its own. Staging a version twice is refused by npm, which here means
+      # that it already waits for approval.
+      - name: Stage with provenance
+        run: |
+          [[ "$VERSION" =~ $VERSION_RE ]] || { echo "::error::bad version"; exit 1; }
+          tarball="${PWD}/package/${PACKAGE}-${VERSION}.tgz"
+          test "sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)" = "$INTEGRITY"
+          [[ "$(printf '%s\n11.15.0\n' "$(npm --version)" | sort -V | head -n1)" == 11.15.0 ]] || {
+            echo "::error::npm $(npm --version) is too old for staged publishing (needs 11.15.0)"; exit 1
+          }
+          if npm stage publish "$tarball" --provenance --access public --ignore-scripts > "$RUNNER_TEMP/out" 2>&1; then
+            cat "$RUNNER_TEMP/out"
+          else
+            cat "$RUNNER_TEMP/out" >&2
+            grep -Eqi 'E409|EPUBLISHCONFLICT|already (exists|staged)|cannot publish over|previously published|version conflict' \
+              "$RUNNER_TEMP/out" || { echo "::error::npm stage publish failed"; exit 1; }
+          fi
+          {
+            echo "### Approve ${PACKAGE} ${VERSION} on npmjs.com"
+            echo "Open the [package](https://www.npmjs.com/package/${PACKAGE}), *Staged Packages*, and approve it with 2FA."
+            echo "This run is waiting and does the rest. Integrity: \`${INTEGRITY}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::${PACKAGE} ${VERSION} is staged: approve it on npmjs.com now, this run is waiting"
+
+  npm:
+    name: Wait for the npm approval
+    needs: [plan, build, stage]
+    # `stage` is skipped when finishing a version that is already on npm.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.stage.result == 'success' || needs.plan.outputs.mode == 'finish')
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      integrity: ${{ steps.wait.outputs.integrity }}
+      tarball: ${{ steps.wait.outputs.tarball }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: wait
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          # The approved tarball must be the one this run staged; when finishing, npm's is taken as it is.
+          EXPECTED: ${{ needs.plan.outputs.mode == 'publish' && needs.build.outputs.integrity || '-' }}
+          MINUTES: ${{ inputs.npm-wait-minutes }}
+        run: node scripts/release.ts wait-npm "$VERSION" "$EXPECTED" "$MINUTES" | tee -a "$GITHUB_OUTPUT"
+
+  github:
+    name: GitHub Release
+    needs: [plan, build, npm]
+    if: '!cancelled() && needs.npm.result == ''success'''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # tag and GitHub Release
+      id-token: write # Sigstore attestation
+      attestations: write
+      artifact-metadata: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      TARBALL: ${{ needs.npm.outputs.tarball }}
+      INTEGRITY: ${{ needs.npm.outputs.integrity }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            uploads.github.com:443
+            token.actions.githubusercontent.com:443
+            registry.npmjs.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.package-artifact }}
+          path: package
+          merge-multiple: true
+      # The release carries npm's own bytes, never a rebuild.
+      - name: Assets
+        run: |
+          [[ "$VERSION" =~ $VERSION_RE ]] || { echo "::error::bad version"; exit 1; }
+          mkdir release && cd release
+          curl -fsS --retry 4 --max-time 60 -o "${PACKAGE}-${VERSION}.tgz" "$TARBALL"
+          test "sha512-$(openssl dgst -sha512 -binary "${PACKAGE}-${VERSION}.tgz" | base64 -w0)" = "$INTEGRITY"
+          cp "../package/${PACKAGE}-${VERSION}.cdx.json" ../package/server.json .
+          sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Create the release
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          if draft="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [[ "$draft" == false ]] || { echo "::error::v${VERSION} is a draft release; delete it and rerun"; exit 1; }
+            echo "v${VERSION} already has a GitHub Release"; exit 0
+          fi
+          jq -c . "$BUNDLE" > "release/${PACKAGE}-${VERSION}.intoto.jsonl"
+          prerelease=(); [[ "$VERSION" != *-* ]] || prerelease=(--prerelease)
+          gh release create "v${VERSION}" release/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "v${VERSION}" --notes-file package/notes.md "${prerelease[@]}"
+
+  image:
+    name: Docker image
+    needs: [plan, build, npm]
+    if: '!cancelled() && needs.npm.result == ''success'''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write # push to ghcr.io
+      id-token: write # keyless signature and attestations
+      attestations: write
+      artifact-metadata: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            release-assets.githubusercontent.com:443
+            token.actions.githubusercontent.com:443
+            registry.npmjs.org:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.package-artifact }},${{ needs.build.outputs.image-artifact }}
+          path: dist
+          merge-multiple: true
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        name: Push the version (an existing tag is kept, never overwritten)
+        run: |
+          [[ "$VERSION" =~ $VERSION_RE ]] || { echo "::error::bad version"; exit 1; }
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${PACKAGE}"
+          if ! skopeo inspect --raw "docker://${image}:${VERSION}" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/err"; then
+            grep -Eqi 'manifest unknown|not found|name unknown' "$RUNNER_TEMP/err" || { cat "$RUNNER_TEMP/err" >&2; exit 1; }
+            skopeo copy --all --preserve-digests oci-archive:dist/image.oci.tar "docker://${image}:${VERSION}"
+            skopeo inspect --raw "docker://${image}:${VERSION}" > "$RUNNER_TEMP/manifest"
+          else
+            echo "::notice::${image}:${VERSION} already exists; it is signed and tagged, not pushed again"
+          fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "digest=sha256:$(sha256sum "$RUNNER_TEMP/manifest" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the digest and verify it as a user would
+        env:
+          REF: ${{ steps.push.outputs.image }}@${{ steps.push.outputs.digest }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+        run: |
+          cosign sign --yes "$REF"
+          cosign verify "$REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github\.com/${WORKFLOW_REPOSITORY}/\.github/workflows/release\.yml@" \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" > /dev/null
+      - name: Attest provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: dist/${{ inputs.package }}-${{ needs.plan.outputs.version }}.cdx.json
+          push-to-registry: true
+      # Last, so that X.Y and latest only ever point at a signed image. They never move backwards.
+      - name: Move X.Y and latest
+        shell: bash
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          node scripts/release.ts image-tags "$VERSION" > "$RUNNER_TEMP/tags"
+          while read -r tag; do
+            [[ "$tag" == "$VERSION" ]] || skopeo copy --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:${tag}"
+          done < "$RUNNER_TEMP/tags"
+
+  registry:
+    name: MCP Registry
+    needs: [plan, build, npm]
+    if: '!cancelled() && needs.npm.result == ''success'''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # mcp-publisher login github-oidc
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      REGISTRY_URL: https://registry.modelcontextprotocol.io
+      # renovate: datasource=github-release-attachments depName=modelcontextprotocol/registry
+      MCP_PUBLISHER_VERSION: v1.8.41
+      MCP_PUBLISHER_SHA256: 19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            release-assets.githubusercontent.com:443
+            token.actions.githubusercontent.com:443
+            registry.modelcontextprotocol.io:443
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.package-artifact }}
+          path: package
+          merge-multiple: true
+      - name: Publish server.json unless the version is already listed
+        run: |
+          server="io.github.${GITHUB_REPOSITORY_OWNER}/${PACKAGE}"
+          jq -e --arg name "$server" --arg v "$VERSION" --arg p "$PACKAGE" '
+            .name == $name and .version == $v and
+            all(.packages[]; .version == $v and .identifier == $p) and (.packages | length) > 0
+          ' package/server.json > /dev/null || { echo "::error::server.json does not describe ${server} ${VERSION}"; exit 1; }
+          code="$(curl -sS --retry 4 --max-time 30 -o /dev/null -w '%{http_code}' \
+            "${REGISTRY_URL}/v0.1/servers/${server/\//%2F}/versions/${VERSION}")"
+          [[ "$code" != 200 ]] || { echo "::notice::${server} ${VERSION} is already listed"; exit 0; }
+          [[ "$code" == 404 ]] || { echo "::error::the MCP Registry answered HTTP ${code}"; exit 1; }
+          file=mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL --retry 4 --max-time 120 -o "$RUNNER_TEMP/$file" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${file}"
+          echo "${MCP_PUBLISHER_SHA256}  $RUNNER_TEMP/$file" | sha256sum -c --strict -
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" validate package/server.json
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc --registry "$REGISTRY_URL"
+          "$RUNNER_TEMP/mcp-publisher" publish package/server.json
+
+  verify:
+    name: Verify every channel
+    needs: [plan, build, stage, npm, github, image, registry]
+    if: >-
+      !cancelled() && inputs.enabled &&
+      (needs.plan.outputs.mode == 'publish' || needs.plan.outputs.mode == 'finish')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node scripts/release.ts verify "$VERSION"
