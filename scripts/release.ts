@@ -2,12 +2,14 @@
 // Release logic shared by the bridge repositories. Runs on Node 24 with no dependencies, from the root of the
 // repository being released. Settings come from the environment: PACKAGE, DOCKERFILE, GITHUB_REPOSITORY, and for the
 // GitHub API GH_TOKEN.
-//   plan                   what the workflow should do now, as step outputs: mode=version|publish|finish|none, version, sha
+//   plan                   what the workflow should do now, as step outputs: mode=version|publish|finish|none, version,
+//                          sha, npm-tag, backport
 //   dependency-changeset   write a changeset for shipped dependency updates that were merged without one
 //   notes <version>        the version's section of the changelog
 //   wait-npm <version> <integrity|-> <minutes>   wait until the version is live on npm; print its integrity and tarball
 //   image-tags <version>   the image tags of the version, one per line; X.Y and latest never move backwards
 //   verify <version>       fail unless npm, the GitHub Release, the image and the MCP Registry all have the version
+// GITHUB_REF decides whether this is a backport: main releases normally, release/x.y releases patches of x.y only.
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -42,8 +44,27 @@ function compareStable(a: string, b: string): number {
 const stableOnly = (versions: readonly string[]): string[] =>
   versions.filter((v) => SEMVER_RE.test(v) && !v.includes('-'));
 
-/** `X.Y.Z` always; `X.Y` and `latest` only when no published stable version is higher; a prerelease only its own. */
-export function imageTags(version: string, published: readonly string[]): string[] {
+export interface ReleaseRef {
+  /** A patch of an older minor, from its `release/x.y` branch. It never becomes `latest` anywhere. */
+  readonly backport: boolean;
+  /** The npm dist-tag. Approving a version staged as `latest` moves `latest` to it, whatever its number. */
+  readonly npmTag: string;
+}
+
+/** `main` releases anything; `release/x.y` only `x.y.*`; any other ref nothing. */
+export function releaseRef(ref: string, version: string): ReleaseRef {
+  if (ref === 'refs/heads/main') return { backport: false, npmTag: version.includes('-') ? 'next' : 'latest' };
+  const line = /^refs\/heads\/release\/(\d+\.\d+)$/.exec(ref)?.[1];
+  if (line === undefined) return fail(`releases run from main or release/<major>.<minor> only, not ${ref}`);
+  if (!version.startsWith(`${line}.`)) return fail(`release/${line} releases ${line}.x only, not ${version}`);
+  return { backport: true, npmTag: `release-${line}` };
+}
+
+/**
+ * `X.Y.Z` always; `X.Y` and `latest` only when no published stable version is higher; a prerelease only its own, and a
+ * backport never `latest`.
+ */
+export function imageTags(version: string, published: readonly string[], backport = false): string[] {
   if (!SEMVER_RE.test(version)) fail(`not a version: ${version}`);
   if (version.includes('-')) return [version];
   const stable = stableOnly(published);
@@ -51,7 +72,7 @@ export function imageTags(version: string, published: readonly string[]): string
   const highest = (among: string[]) => among.every((v) => compareStable(v, version) <= 0);
   const tags = [version];
   if (highest(stable.filter((v) => v.startsWith(`${line}.`)))) tags.push(line);
-  if (highest(stable)) tags.push('latest');
+  if (!backport && highest(stable)) tags.push('latest');
   return tags;
 }
 
@@ -224,9 +245,9 @@ export class Channels {
 
 /**
  * What a version lacks besides npm. The moving tags are written last, after signing, so a `latest` that points elsewhere
- * also reveals an image job that stopped halfway.
+ * also reveals an image job that stopped halfway. Backports are not listed in the MCP Registry.
  */
-export async function missingAfterNpm(channels: Channels, version: string): Promise<string[]> {
+export async function missingAfterNpm(channels: Channels, version: string, backport = false): Promise<string[]> {
   const [released, image, listed, versions] = await Promise.all([
     channels.released(version),
     channels.imageAt(version),
@@ -236,10 +257,10 @@ export async function missingAfterNpm(channels: Channels, version: string): Prom
   const missing: string[] = [];
   if (!released) missing.push('GitHub Release');
   if (image === undefined) missing.push('Docker image');
-  else if (imageTags(version, versions).includes('latest')) {
+  else if (imageTags(version, versions, backport).includes('latest')) {
     if ((await channels.imageAt('latest'))?.digest !== image.digest) missing.push('Docker image tag latest');
   }
-  if (!listed) missing.push('MCP Registry');
+  if (!backport && !listed) missing.push('MCP Registry');
   return missing;
 }
 
@@ -259,9 +280,15 @@ export interface Plan {
  */
 export async function decidePlan(
   channels: Channels,
-  input: { version: string; pending: number; headSha: string; dependencyChanges: () => Promise<DependencyChange[]> },
+  input: {
+    version: string;
+    pending: number;
+    headSha: string;
+    backport?: boolean;
+    dependencyChanges: () => Promise<DependencyChange[]>;
+  },
 ): Promise<Plan> {
-  const { version, pending, headSha } = input;
+  const { version, pending, headSha, backport = false } = input;
   if (pending > 0) return { mode: 'version', sha: headSha };
   if (version === '0.0.0') return { mode: 'none', sha: headSha };
   if ((await channels.npm(version)) === undefined) {
@@ -269,12 +296,16 @@ export async function decidePlan(
       fail(`v${version} has a GitHub Release but is not on npm; fix it by hand before releasing`);
     const tag = await channels.tagCommit(version);
     if (tag !== undefined && tag !== headSha) fail(`tag v${version} already exists on another commit (${tag})`);
-    const newer = stableOnly(await channels.npmVersions()).filter((v) => compareStable(v, version) > 0);
+    // A backport is older than main's versions by nature; it must still be the newest of its own line.
+    const line = `${version.split('.').slice(0, 2).join('.')}.`;
+    const newer = stableOnly(await channels.npmVersions())
+      .filter((v) => !backport || v.startsWith(line))
+      .filter((v) => compareStable(v, version) > 0);
     if (!version.includes('-') && newer.length > 0)
       fail(`npm already has ${newer.sort(compareStable).at(-1)}; refusing to publish the older ${version}`);
     return { mode: 'publish', sha: headSha };
   }
-  const missing = await missingAfterNpm(channels, version);
+  const missing = await missingAfterNpm(channels, version, backport);
   if (missing.length > 0)
     return {
       mode: 'finish',
@@ -472,13 +503,13 @@ export async function waitForNpm(
     if (live !== undefined) {
       if (expected !== '-' && live.integrity !== expected)
         fail(
-          `the approved ${version} was staged by another run (npm ${live.integrity}, this run ${expected}). Run Release again on main: it finishes the version from the commit npm has.`,
+          `the approved ${version} was staged by another run (npm ${live.integrity}, this run ${expected}). Run Release again on the same branch: it finishes the version from the commit npm has.`,
         );
       return live;
     }
     if (Date.now() >= deadline)
       fail(
-        `${version} was not approved on npmjs.com within ${minutes} minutes. Approve it there, then re-run the failed jobs or run Release again on main.`,
+        `${version} was not approved on npmjs.com within ${minutes} minutes. Approve it there, then re-run the failed jobs or run Release again on the same branch.`,
       );
     console.error(`waiting for the approval of ${version} on npmjs.com`);
     await sleep(pollMs);
@@ -486,7 +517,11 @@ export async function waitForNpm(
 }
 
 /** One line per channel; `ok` is false when any of them lacks the version. */
-export async function verify(channels: Channels, version: string): Promise<{ ok: boolean; lines: string[] }> {
+export async function verify(
+  channels: Channels,
+  version: string,
+  backport = false,
+): Promise<{ ok: boolean; lines: string[] }> {
   const [npm, released, image, listed, versions] = await Promise.all([
     channels.npm(version),
     channels.released(version),
@@ -498,10 +533,10 @@ export async function verify(channels: Channels, version: string): Promise<{ ok:
     ['npm', npm !== undefined],
     ['GitHub Release', released],
     ...PLATFORMS.map((p): [string, boolean] => [`Docker image ${p}`, image?.platforms.includes(p) ?? false]),
-    ['MCP Registry', listed],
+    ...(backport ? [] : [['MCP Registry', listed] as [string, boolean]]),
   ];
   if (npm !== undefined && image !== undefined)
-    for (const tag of imageTags(version, versions).slice(1))
+    for (const tag of imageTags(version, versions, backport).slice(1))
       checks.push([`Docker tag ${tag}`, (await channels.imageAt(tag))?.digest === image.digest]);
   return { ok: checks.every(([, ok]) => ok), lines: checks.map(([name, ok]) => `${ok ? '✅' : '❌'} ${name}`) };
 }
@@ -512,6 +547,7 @@ async function main([command, ...args]: string[]): Promise<void> {
   const target = targetOf(env['PACKAGE'] ?? '', env['GITHUB_REPOSITORY'] ?? '');
   const dockerfile = env['DOCKERFILE'] || 'docker/Dockerfile';
   const channels = new Channels(target, fetch, env['GH_TOKEN']);
+  const ref = env['GITHUB_REF'] ?? '';
   const versionArg = (): string => (SEMVER_RE.test(args[0] ?? '') ? (args[0] as string) : fail('a version is needed'));
   const cliVersion = (): string => {
     const cli = JSON.parse(readFileSync(`${root}/${CLI_DIR}/package.json`, 'utf8')) as Record<string, string>;
@@ -523,13 +559,19 @@ async function main([command, ...args]: string[]): Promise<void> {
 
   switch (command) {
     case 'plan': {
-      if (env['GITHUB_REF'] !== 'refs/heads/main') fail(`releases run from main only, not ${env['GITHUB_REF']}`);
       const headSha = COMMIT_RE.test(env['GITHUB_SHA'] ?? '') ? (env['GITHUB_SHA'] as string) : fail('no GITHUB_SHA');
       const version = cliVersion();
+      const { backport, npmTag } = releaseRef(ref, version);
       const pending = readdirSync(`${root}/.changeset`).filter((f) => f.endsWith('.md') && f !== 'README.md').length;
-      const plan = await decidePlan(channels, { version, pending, headSha, dependencyChanges: () => changes(version) });
+      const plan = await decidePlan(channels, {
+        version,
+        pending,
+        headSha,
+        backport,
+        dependencyChanges: () => changes(version),
+      });
       if (plan.notice) console.error(`::notice::${plan.notice}`);
-      console.log(`mode=${plan.mode}\nversion=${version}\nsha=${plan.sha}`);
+      console.log(`mode=${plan.mode}\nversion=${version}\nsha=${plan.sha}\nnpm-tag=${npmTag}\nbackport=${backport}`);
       return;
     }
     case 'dependency-changeset': {
@@ -555,21 +597,24 @@ async function main([command, ...args]: string[]): Promise<void> {
       return;
     }
     case 'image-tags': {
-      console.log(imageTags(versionArg(), await channels.npmVersions()).join('\n'));
+      const version = versionArg();
+      const { backport } = releaseRef(ref, version);
+      console.log(imageTags(version, await channels.npmVersions(), backport).join('\n'));
       return;
     }
     case 'verify': {
       const version = versionArg();
-      let result = await verify(channels, version);
+      const { backport } = releaseRef(ref, version);
+      let result = await verify(channels, version, backport);
       // A channel can take a moment to show what was just published.
       for (let i = 0; i < 5 && !result.ok; i++) {
         await sleep(10_000);
-        result = await verify(channels, version);
+        result = await verify(channels, version, backport);
       }
       const report = [`${target.packageName} ${version}`, '', ...result.lines.map((l) => `- ${l}`), ''].join('\n');
       console.log(report);
       if (env['GITHUB_STEP_SUMMARY']) appendFileSync(env['GITHUB_STEP_SUMMARY'], `### ${report}`);
-      if (!result.ok) fail(`${version} is not released everywhere. Fix the failed job, then run Release again on main.`);
+      if (!result.ok) fail(`${version} is not released everywhere. Fix the failed job, then run Release again on the same branch.`);
       return;
     }
     default:

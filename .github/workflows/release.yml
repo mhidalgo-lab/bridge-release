@@ -1,4 +1,5 @@
-# The release of every bridge repository (README.md). Called from the repository's own `release.yml` on push to main.
+# The release of every bridge repository (README.md). Called from the repository's own `release.yml` on push to
+# main, or to release/x.y for a patch of an older minor (a backport: never `latest`, not in the MCP Registry).
 #
 #   plan → version                                     changesets, or shipped dependency updates: the version PR
 #   plan → build → stage → npm → github, image, registry → verify
@@ -48,6 +49,8 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       version: ${{ steps.plan.outputs.version }}
       sha: ${{ steps.plan.outputs.sha }}
+      npm-tag: ${{ steps.plan.outputs.npm-tag }}
+      backport: ${{ steps.plan.outputs.backport }}
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -144,6 +147,7 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       INTEGRITY: ${{ needs.build.outputs.integrity }}
+      NPM_TAG: ${{ needs.plan.outputs.npm-tag }}
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
@@ -170,12 +174,15 @@ jobs:
       - name: Stage with provenance
         run: |
           [[ "$VERSION" =~ $VERSION_RE ]] || { echo "::error::bad version"; exit 1; }
+          # Approving a version staged as `latest` moves `latest` to it: only main may do that.
+          [[ "$NPM_TAG" =~ ^(next|release-[0-9]+\.[0-9]+)$ || ("$NPM_TAG" == latest && "$GITHUB_REF" == refs/heads/main) ]] ||
+            { echo "::error::refusing the npm tag '${NPM_TAG}' from ${GITHUB_REF}"; exit 1; }
           tarball="${PWD}/package/${PACKAGE}-${VERSION}.tgz"
           test "sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)" = "$INTEGRITY"
           [[ "$(printf '%s\n11.15.0\n' "$(npm --version)" | sort -V | head -n1)" == 11.15.0 ]] || {
             echo "::error::npm $(npm --version) is too old for staged publishing (needs 11.15.0)"; exit 1
           }
-          if npm stage publish "$tarball" --provenance --access public --ignore-scripts > "$RUNNER_TEMP/out" 2>&1; then
+          if npm stage publish "$tarball" --tag "$NPM_TAG" --provenance --access public --ignore-scripts > "$RUNNER_TEMP/out" 2>&1; then
             cat "$RUNNER_TEMP/out"
           else
             cat "$RUNNER_TEMP/out" >&2
@@ -238,6 +245,7 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       SHA: ${{ needs.plan.outputs.sha }}
+      BACKPORT: ${{ needs.plan.outputs.backport }}
       TARBALL: ${{ needs.npm.outputs.tarball }}
       INTEGRITY: ${{ needs.npm.outputs.integrity }}
       GH_TOKEN: ${{ github.token }}
@@ -270,6 +278,11 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: release/*
+      - name: Attest the SBOM of the tarball
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/${{ inputs.package }}-${{ needs.plan.outputs.version }}.tgz
+          sbom-path: release/${{ inputs.package }}-${{ needs.plan.outputs.version }}.cdx.json
       - name: Create the release
         env:
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
@@ -279,9 +292,10 @@ jobs:
             echo "v${VERSION} already has a GitHub Release"; exit 0
           fi
           jq -c . "$BUNDLE" > "release/${PACKAGE}-${VERSION}.intoto.jsonl"
-          prerelease=(); [[ "$VERSION" != *-* ]] || prerelease=(--prerelease)
+          flags=(); [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
+          [[ "$BACKPORT" == false ]] || flags+=(--latest=false)
           gh release create "v${VERSION}" release/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
-            --title "v${VERSION}" --notes-file package/notes.md "${prerelease[@]}"
+            --title "v${VERSION}" --notes-file package/notes.md "${flags[@]}"
 
   image:
     name: Docker image
@@ -384,7 +398,7 @@ jobs:
   registry:
     name: MCP Registry
     needs: [plan, build, npm]
-    if: '!cancelled() && needs.npm.result == ''success'''
+    if: '!cancelled() && needs.npm.result == ''success'' && needs.plan.outputs.backport == ''false'''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

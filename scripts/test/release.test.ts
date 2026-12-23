@@ -14,6 +14,7 @@ import {
   extractNotes,
   imageTags,
   type Manifest,
+  releaseRef,
   runtimeImage,
   shippedDependencies,
   shippedDirs,
@@ -154,6 +155,43 @@ describe('plan', () => {
   it('fails instead of guessing when a channel does not answer', async () => {
     for (const host of ['registry.npmjs.org', 'api.github.com', 'ghcr.io', 'registry.modelcontextprotocol.io'])
       await assert.rejects(plan({ ...complete, status: { [host]: 503 } }), /did not answer: HTTP 503/, host);
+  });
+});
+
+describe('backports from release/x.y', () => {
+  const backport = (world: World, version = '1.0.1') =>
+    decidePlan(channels(world), { version, pending: 0, headSha: HEAD, backport: true, dependencyChanges: async () => [] });
+  const done: World = {
+    npm: ['1.0.0', '1.0.1', '1.1.0'],
+    released: ['1.0.1'],
+    images: { '1.0.1': image, '1.0': image, '1.1.0': { digest: 'sha256:2' }, latest: { digest: 'sha256:2' } },
+  };
+
+  it('releases only from main, or from the branch of its own minor', () => {
+    assert.deepEqual(releaseRef('refs/heads/main', '1.1.0'), { backport: false, npmTag: 'latest' });
+    assert.deepEqual(releaseRef('refs/heads/main', '1.1.0-rc.1'), { backport: false, npmTag: 'next' });
+    assert.deepEqual(releaseRef('refs/heads/release/1.0', '1.0.1'), { backport: true, npmTag: 'release-1.0' });
+    for (const ref of ['', 'refs/heads/feat/x', 'refs/tags/v1.0.1', 'refs/heads/release/1', 'refs/heads/release/1.0/x'])
+      assert.throws(() => releaseRef(ref, '1.0.1'), /releases run from/, ref);
+    assert.throws(() => releaseRef('refs/heads/release/1.0', '1.1.0'), /releases 1\.0\.x only/);
+    assert.throws(() => releaseRef('refs/heads/release/1.1', '1.10.0'), /releases 1\.1\.x only/);
+  });
+
+  it('publishes below the newest version, but never below the newest of its line', async () => {
+    assert.equal((await backport({ npm: ['1.0.0', '1.1.0'] })).mode, 'publish');
+    await assert.rejects(plan({ npm: ['1.0.0', '1.1.0'] }, [], 0, '1.0.1'), /refusing to publish the older/);
+    await assert.rejects(backport({ npm: ['1.0.2', '1.1.0'] }), /npm already has 1\.0\.2/);
+  });
+
+  it('is complete without latest and without the MCP Registry', async () => {
+    assert.equal((await backport(done)).mode, 'none');
+    assert.equal((await verify(channels(done), '1.0.1', true)).ok, true);
+    assert.equal((await verify(channels(done), '1.0.1')).ok, false);
+    assert.equal((await backport({ ...done, images: {} })).mode, 'finish');
+  });
+
+  it('never takes the latest image tag, even as the highest version', () => {
+    assert.deepEqual(imageTags('1.0.1', ['1.0.0'], true), ['1.0.1', '1.0']);
   });
 });
 

@@ -33,7 +33,7 @@ such a run adds name the newer commit of the run; the content is still that of t
 name: Release
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/*'] # release/*: only if you ship backports
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -60,13 +60,23 @@ jobs:
 - `pnpm smoke:docker --image <tag>`: tests an existing local image.
 - A Dockerfile (`docker/Dockerfile`, or the `dockerfile` input) whose build stages use
   `FROM --platform=$BUILDPLATFORM` and whose last stage only copies files.
-- The environment `release` with a required reviewer, limited to `main`.
+- The environment `release` with a required reviewer, limited to `main` (and `release/*` for backports).
 - npm: a trusted publisher for the repository, `release.yml` and the environment `release`, allowing only
   `npm stage publish`; publishing access set to "require 2FA and disallow tokens".
 - The GHCR package public and writable by the repository's Actions.
 
 Pull requests can call `build.yml`, which builds the package and the image exactly as a release does and needs only
 `contents: read`.
+
+## Backports
+
+A fix for an older minor ships from a `release/x.y` branch with the same three actions. Create the branch from the
+newest `vX.Y.*` tag, protect it like `main`, bring `release.yml` and the scripts it needs up to date with `main`, and
+merge the fix with a patch changeset. The branch releases `x.y.*` only, and a backport never becomes the default:
+
+- npm dist-tag `release-x.y`, never `latest`; the GitHub Release is not marked latest;
+- image tags `X.Y.Z` and `X.Y`, never `latest`;
+- not listed in the MCP Registry, which clients use to find the newest version.
 
 ## Verifying a release
 
@@ -81,7 +91,11 @@ gh attestation verify oci://ghcr.io/mhidalgo-lab/<server>:<version> --repo mhida
   --signer-workflow mhidalgo-lab/bridge-release/.github/workflows/release.yml
 ```
 
+The files of a GitHub Release verify the same way (`gh attestation verify <file> --repo ... --signer-workflow ...`).
+Without `--signer-workflow` (or `--signer-repo mhidalgo-lab/bridge-release`), `gh` expects the server's own repository
+to have signed and refuses. Add `--predicate-type https://cyclonedx.org/bom` for the SBOM of the image or the tarball.
+
 ## Changing the process
 
-Releases run from `main` only; there are no `release/x.y` backports yet. Change it here, tag a version, and Renovate
-updates the pinned commit in each server. `node --test scripts/test/*.test.ts` runs the tests.
+Change it here, tag a version, and Renovate updates the pinned commit in each server.
+`node --test scripts/test/*.test.ts` runs the tests.
