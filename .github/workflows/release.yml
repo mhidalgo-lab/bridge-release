@@ -407,8 +407,8 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       REGISTRY_URL: https://registry.modelcontextprotocol.io
       # renovate: datasource=github-release-attachments depName=modelcontextprotocol/registry
-      MCP_PUBLISHER_VERSION: v1.8.42
-      MCP_PUBLISHER_SHA256: f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694
+      MCP_PUBLISHER_VERSION: v1.8.43
+      MCP_PUBLISHER_SHA256: e648d3fb336d7d80e3a4b3e4cdf34fd3af0aeec7c97f5e3d31ef38ef5f59b4e1
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
