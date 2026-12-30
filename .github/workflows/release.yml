@@ -353,7 +353,13 @@ jobs:
           if ! skopeo inspect --raw "docker://${image}:${VERSION}" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/err"; then
             grep -Eqi 'manifest unknown|not found|name unknown' "$RUNNER_TEMP/err" || { cat "$RUNNER_TEMP/err" >&2; exit 1; }
             skopeo copy --all --preserve-digests oci-archive:dist/image.oci.tar "docker://${image}:${VERSION}"
-            skopeo inspect --raw "docker://${image}:${VERSION}" > "$RUNNER_TEMP/manifest"
+            # The registry may not know a tag yet in the first seconds after its push.
+            tries=1
+            until skopeo inspect --raw "docker://${image}:${VERSION}" > "$RUNNER_TEMP/manifest" 2> "$RUNNER_TEMP/err"; do
+              ((tries < 13)) || { cat "$RUNNER_TEMP/err" >&2; echo "::error::${image}:${VERSION} was pushed, but the registry does not show it"; exit 1; }
+              tries=$((tries + 1))
+              sleep 5
+            done
           else
             echo "::notice::${image}:${VERSION} already exists; it is signed and tagged, not pushed again"
           fi
