@@ -372,10 +372,16 @@ jobs:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
         run: |
           cosign sign --yes "$REF"
-          cosign verify "$REF" \
+          # The registry may not show a signature yet in the first seconds after its push.
+          tries=1
+          until cosign verify "$REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity-regexp "^https://github\.com/${WORKFLOW_REPOSITORY}/\.github/workflows/release\.yml@" \
-            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" > /dev/null
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" > /dev/null 2> "$RUNNER_TEMP/err"; do
+            ((tries < 13)) || { cat "$RUNNER_TEMP/err" >&2; echo "::error::${REF} was signed, but the signature cannot be verified"; exit 1; }
+            tries=$((tries + 1))
+            sleep 5
+          done
       - name: Attest provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
